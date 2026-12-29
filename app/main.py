@@ -8,6 +8,7 @@ from app.llm.factory import get_provider
 from app.llm.openai_compat import OpenAICompatProvider
 from app.storage.base import SessionTelemetry
 from app.storage.json_store import JsonChatStore
+from app.storage.postgres_store import PostgresChatStore
 
 load_dotenv()
 
@@ -33,6 +34,18 @@ def parse_optional_int(env_name: str) -> int | None:
         return None
 
 
+def build_store():
+    backend = os.getenv("CHAT_STORE_BACKEND", "json").strip().lower()
+    if backend == "postgres":
+        dsn = os.getenv("DATABASE_URL", "").strip()
+        if not dsn:
+            raise RuntimeError(
+                "DATABASE_URL is required when CHAT_STORE_BACKEND=postgres"
+            )
+        return PostgresChatStore(dsn=dsn), "postgres"
+    return JsonChatStore(), "json"
+
+
 async def chat_loop() -> None:
     provider = get_provider()
     model = os.getenv("LLM_MODEL", "openrouter/free")
@@ -42,7 +55,7 @@ async def chat_loop() -> None:
 
     vendor = os.getenv("LLM_VENDOR", "openrouter").strip().lower()
     session_id = os.getenv("CHAT_SESSION_ID", "default")
-    store = JsonChatStore()
+    store, store_backend = build_store()
 
     override_window = parse_optional_int("LLM_CONTEXT_WINDOW")
     compaction_cfg = CompactionConfig.for_model(
@@ -57,9 +70,14 @@ async def chat_loop() -> None:
         compaction=compaction_cfg,
     )
 
-    # Restore rolling summary metadata from local store if present
+    # Restore persisted turns and rolling summary metadata from the active store
+    persisted_turns = store.load_turns(session_id)
+    if persisted_turns:
+        conv.load_turns(persisted_turns)
+
     summary, compacted_turns, compaction_count = store.load_compaction(
-        session_id)
+        session_id
+    )
     ctx.summary = summary
     ctx.compacted_turns = compacted_turns
     ctx.compaction_count = compaction_count
@@ -81,7 +99,9 @@ async def chat_loop() -> None:
         )
 
     print(
-        f"Chat started (model={model}, window={ctx.compaction.effective_context_window}). "
+        f"Chat started (model={model}, store={store_backend}, session={session_id}, "
+        f"restored_turns={len(persisted_turns)}, "
+        f"window={ctx.compaction.effective_context_window}). "
         "Type /exit to quit, /clear to reset history, /stats for telemetry.\n"
     )
 
@@ -146,6 +166,8 @@ async def chat_loop() -> None:
                 store.append_turn(session_id, "assistant", assistant_reply)
                 save_telemetry(ctx.estimate_tokens(conv.turns(), model=model))
     finally:
+        if hasattr(store, "close"):
+            store.close()
         if summary_provider is not provider and hasattr(summary_provider, "close"):
             await summary_provider.close()
         if hasattr(provider, "close"):

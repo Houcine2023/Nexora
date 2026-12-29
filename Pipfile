@@ -8,6 +8,7 @@ openai = "*"
 dotenv = "*"
 tiktoken = "*"
 transformers = "*"
+psycopg = {extras = ["binary"], version = "*"}
 
 [dev-packages]
 

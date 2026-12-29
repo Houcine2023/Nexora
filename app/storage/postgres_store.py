@@ -205,6 +205,42 @@ class PostgresChatStore:
             updated_at=updated_at,
         )
 
+    def list_sessions(self) -> list[SessionTelemetry]:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    session_id, vendor, model, summary_model,
+                    estimated_tokens, total_turns, compacted_turns,
+                    compaction_count, has_summary, summary_chars, updated_at
+                FROM chat_sessions
+                ORDER BY updated_at DESC
+                """
+            )
+            rows = cur.fetchall()
+        sessions: list[SessionTelemetry] = []
+        for row in rows:
+            updated_at = (
+                row[10].isoformat() if hasattr(
+                    row[10], "isoformat") else str(row[10])
+            )
+            sessions.append(
+                SessionTelemetry(
+                    session_id=row[0],
+                    vendor=row[1] or "",
+                    model=row[2] or "",
+                    summary_model=row[3],
+                    estimated_tokens=int(row[4] or 0),
+                    total_turns=int(row[5] or 0),
+                    compacted_turns=int(row[6] or 0),
+                    compaction_count=int(row[7] or 0),
+                    has_summary=bool(row[8]),
+                    summary_chars=int(row[9] or 0),
+                    updated_at=updated_at,
+                )
+            )
+        return sessions
+
     def clear_session(self, session_id: str) -> None:
         with self._conn.cursor() as cur:
             cur.execute(

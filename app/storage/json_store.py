@@ -106,3 +106,25 @@ class JsonChatStore:
             doc["telemetry"]["summary_chars"] = 0
             doc["telemetry"]["updated_at"] = utc_now_iso()
         self._write_doc(session_id, doc)
+
+    def list_sessions(self) -> list[SessionTelemetry]:
+        sessions: list[SessionTelemetry] = []
+        for path in sorted(self.base_dir.glob("*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            raw = doc.get("telemetry")
+            if raw:
+                sessions.append(SessionTelemetry(**raw))
+            else:
+                sessions.append(
+                    SessionTelemetry(
+                        session_id=doc.get("session_id") or path.stem,
+                        vendor="",
+                        model="",
+                        total_turns=len(doc.get("turns", [])),
+                    )
+                )
+        sessions.sort(key=lambda s: s.updated_at, reverse=True)
+        return sessions

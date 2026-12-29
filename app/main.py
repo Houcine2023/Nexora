@@ -1,5 +1,7 @@
 import asyncio
 import os
+import re
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from app.conversation.context_manager import CompactionConfig, ContextManager
@@ -13,6 +15,7 @@ from app.storage.postgres_store import PostgresChatStore
 load_dotenv()
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def build_summary_provider(fallback_provider):
@@ -46,6 +49,18 @@ def build_store():
     return JsonChatStore(), "json"
 
 
+def normalize_session_id(raw_id: str) -> str | None:
+    cleaned = raw_id.strip()
+    if not SESSION_ID_PATTERN.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def generate_session_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return f"session-{stamp}"
+
+
 async def chat_loop() -> None:
     provider = get_provider()
     model = os.getenv("LLM_MODEL", "openrouter/free")
@@ -70,17 +85,24 @@ async def chat_loop() -> None:
         compaction=compaction_cfg,
     )
 
-    # Restore persisted turns and rolling summary metadata from the active store
-    persisted_turns = store.load_turns(session_id)
-    if persisted_turns:
-        conv.load_turns(persisted_turns)
+    def hydrate_session(target_session_id: str) -> int:
+        nonlocal session_id
+        session_id = target_session_id
 
-    summary, compacted_turns, compaction_count = store.load_compaction(
-        session_id
-    )
-    ctx.summary = summary
-    ctx.compacted_turns = compacted_turns
-    ctx.compaction_count = compaction_count
+        conv.clear()
+        ctx.reset()
+
+        persisted_turns = store.load_turns(session_id)
+        if persisted_turns:
+            conv.load_turns(persisted_turns)
+
+        summary, compacted_turns, compaction_count = store.load_compaction(
+            session_id
+        )
+        ctx.summary = summary
+        ctx.compacted_turns = compacted_turns
+        ctx.compaction_count = compaction_count
+        return len(persisted_turns)
 
     def save_telemetry(estimated_tokens: int) -> None:
         store.save_telemetry(
@@ -98,11 +120,13 @@ async def chat_loop() -> None:
             )
         )
 
+    restored_count = hydrate_session(session_id)
+
     print(
         f"Chat started (model={model}, store={store_backend}, session={session_id}, "
-        f"restored_turns={len(persisted_turns)}, "
+        f"restored_turns={restored_count}, "
         f"window={ctx.compaction.effective_context_window}). "
-        "Type /exit to quit, /clear to reset history, /stats for telemetry.\n"
+        "Commands: /exit, /clear, /stats, /sessions, /new [id], /switch <id>\n"
     )
 
     try:
@@ -121,12 +145,61 @@ async def chat_loop() -> None:
             if user_input == "/stats":
                 est = ctx.estimate_tokens(conv.turns(), model=model)
                 print(
-                    f"[stats] turns={len(conv.turns())} | est_tokens={est} | "
-                    f"window={ctx.compaction.effective_context_window} | "
+                    f"[stats] session={session_id} | turns={len(conv.turns())} | "
+                    f"est_tokens={est} | window={ctx.compaction.effective_context_window} | "
                     f"trigger={ctx.compaction.trigger_tokens} | "
                     f"compacted_turns={ctx.compacted_turns} | "
                     f"compactions={ctx.compaction_count} | "
                     f"summary_chars={len(ctx.summary)}\n"
+                )
+                continue
+            if user_input == "/sessions":
+                sessions = store.list_sessions()
+                if not sessions:
+                    print("No saved sessions found.\n")
+                    continue
+                print("Saved sessions:")
+                for item in sessions:
+                    marker = "*" if item.session_id == session_id else " "
+                    print(
+                        f" {marker} {item.session_id} | turns={item.total_turns} | "
+                        f"compactions={item.compaction_count} | model={item.model or '-'} | "
+                        f"updated={item.updated_at}"
+                    )
+                print()
+                continue
+            if user_input == "/new" or user_input.startswith("/new "):
+                parts = user_input.split(maxsplit=1)
+                requested_id = parts[1] if len(
+                    parts) == 2 else generate_session_id()
+                new_id = normalize_session_id(requested_id)
+                if not new_id:
+                    print(
+                        "Invalid session ID. Use 1-64 chars: letters, numbers, '-', '_'.\n"
+                    )
+                    continue
+                restored_count = hydrate_session(new_id)
+                save_telemetry(0)
+                print(
+                    f"Switched to new session '{session_id}' "
+                    f"(restored_turns={restored_count}).\n"
+                )
+                continue
+            if user_input.startswith("/switch"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    print("Usage: /switch <session_id>\n")
+                    continue
+                target_id = normalize_session_id(parts[1])
+                if not target_id:
+                    print(
+                        "Invalid session ID. Use 1-64 chars: letters, numbers, '-', '_'.\n"
+                    )
+                    continue
+                restored_count = hydrate_session(target_id)
+                print(
+                    f"Switched to session '{session_id}' "
+                    f"(restored_turns={restored_count}).\n"
                 )
                 continue
 

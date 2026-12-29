@@ -1,0 +1,17 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local JSON session data & telemetry
+.data/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

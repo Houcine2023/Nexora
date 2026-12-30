@@ -43,3 +43,11 @@ class MemoryStore(Protocol):
     def delete_memory(self, namespace: str, memory_id: str) -> bool: ...
 
     def clear_memories(self, namespace: str = "global") -> None: ...
+
+    def update_memory(
+        self,
+        namespace: str,
+        memory_id: str,
+        content: str,
+        category: str = "fact",
+    ) -> MemoryRecord | None: ...

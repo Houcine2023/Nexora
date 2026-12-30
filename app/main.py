@@ -60,9 +60,15 @@ def build_store():
 
 
 def build_memory_manager(store_backend: str) -> tuple[MemoryManager, object]:
-    namespace = os.getenv("MEMORY_NAMESPACE", "global").strip() or "global"
+    global_namespace = os.getenv(
+        "MEMORY_NAMESPACE", "global").strip() or "global"
+    project_raw = os.getenv("MEMORY_PROJECT_NAMESPACE", "").strip()
+    project_namespace = project_raw or None
+
     auto_extract = parse_bool_env("MEMORY_AUTO_EXTRACT", default=True)
-    max_prompt_memories = parse_optional_int("MEMORY_MAX_PROMPT") or 8
+    max_pinned = parse_optional_int("MEMORY_MAX_PINNED") or 8
+    max_contextual = parse_optional_int("MEMORY_MAX_CONTEXTUAL") or 6
+    max_prompt_chars = parse_optional_int("MEMORY_MAX_PROMPT_CHARS") or 1600
 
     if store_backend == "postgres":
         dsn = os.getenv("DATABASE_URL", "").strip()
@@ -73,8 +79,11 @@ def build_memory_manager(store_backend: str) -> tuple[MemoryManager, object]:
     manager = MemoryManager(
         store=memory_store,
         config=MemoryConfig(
-            namespace=namespace,
-            max_prompt_memories=max_prompt_memories,
+            global_namespace=global_namespace,
+            project_namespace=project_namespace,
+            max_pinned=max_pinned,
+            max_contextual=max_contextual,
+            max_prompt_chars=max_prompt_chars,
             auto_extract=auto_extract,
         ),
     )
@@ -104,6 +113,7 @@ async def chat_loop() -> None:
     session_id = os.getenv("CHAT_SESSION_ID", "default")
     store, store_backend = build_store()
     memory, memory_store = build_memory_manager(store_backend)
+    memory_enabled = True
 
     override_window = parse_optional_int("LLM_CONTEXT_WINDOW")
     compaction_cfg = CompactionConfig.for_model(
@@ -154,13 +164,15 @@ async def chat_loop() -> None:
         )
 
     restored_count = hydrate_session(session_id)
+    proj_label = memory.config.project_namespace or "none"
 
     print(
         f"Chat started (model={model}, store={store_backend}, session={session_id}, "
-        f"memory_ns={memory.config.namespace}, restored_turns={restored_count}, "
-        f"window={ctx.compaction.effective_context_window}). "
+        f"mem_global={memory.config.global_namespace}, mem_project={proj_label}, "
+        f"restored_turns={restored_count}, window={ctx.compaction.effective_context_window}). "
         "Commands: /exit, /clear, /stats, /sessions, /new [id], /switch <id>, "
-        "/remember <fact>, /memories, /forget <id>\n"
+        "/remember <fact>, /remember-project <fact>, /memories [global|project], "
+        "/forget <id>, /memory <on|off>\n"
     )
 
     try:
@@ -184,7 +196,7 @@ async def chat_loop() -> None:
                     f"trigger={ctx.compaction.trigger_tokens} | "
                     f"compacted_turns={ctx.compacted_turns} | "
                     f"compactions={ctx.compaction_count} | "
-                    f"summary_chars={len(ctx.summary)}\n"
+                    f"summary_chars={len(ctx.summary)} | memory_enabled={memory_enabled}\n"
                 )
                 continue
             if user_input == "/sessions":
@@ -236,24 +248,48 @@ async def chat_loop() -> None:
                     f"(restored_turns={restored_count}).\n"
                 )
                 continue
+            if user_input.startswith("/remember-project"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    print("Usage: /remember-project <fact>\n")
+                    continue
+                if not memory.config.project_namespace:
+                    print(
+                        "No MEMORY_PROJECT_NAMESPACE configured; saving to global scope.\n"
+                    )
+                    rec = memory.remember(parts[1].strip(), scope="global")
+                else:
+                    rec = memory.remember(parts[1].strip(), scope="project")
+                print(
+                    f"Saved memory [{rec.id}] ({rec.namespace} | {rec.category}): {rec.content}\n"
+                )
+                continue
             if user_input.startswith("/remember"):
                 parts = user_input.split(maxsplit=1)
                 if len(parts) < 2 or not parts[1].strip():
                     print("Usage: /remember <fact>\n")
                     continue
-                rec = memory.remember(parts[1].strip())
+                rec = memory.remember(parts[1].strip(), scope="global")
                 print(
-                    f"Saved memory [{rec.id}] ({rec.category}): {rec.content}\n")
+                    f"Saved memory [{rec.id}] ({rec.namespace} | {rec.category}): {rec.content}\n"
+                )
                 continue
-            if user_input == "/memories":
-                records = memory.list_memories()
-                if not records:
-                    print(
-                        f"No memories in namespace '{memory.config.namespace}'.\n")
+            if user_input == "/memories" or user_input.startswith("/memories "):
+                parts = user_input.split(maxsplit=1)
+                scope_arg = parts[1].strip().lower() if len(
+                    parts) == 2 else None
+                if scope_arg not in {None, "global", "project"}:
+                    print("Usage: /memories [global|project]\n")
                     continue
-                print(f"Memories ({memory.config.namespace}):")
+                records = memory.list_memories(scope=scope_arg)
+                label = scope_arg or "global+project"
+                if not records:
+                    print(f"No memories in scope '{label}'.\n")
+                    continue
+                print(f"Memories ({label}):")
                 for rec in records:
-                    print(f"  {rec.id} | [{rec.category}] {rec.content}")
+                    print(
+                        f"  {rec.id} | {rec.namespace} | [{rec.category}] {rec.content}")
                 print()
                 continue
             if user_input.startswith("/forget"):
@@ -268,10 +304,27 @@ async def chat_loop() -> None:
                 else:
                     print(f"Memory '{mem_id}' not found.\n")
                 continue
+            if user_input.startswith("/memory"):
+                parts = user_input.split(maxsplit=1)
+                mode = parts[1].strip().lower() if len(parts) == 2 else ""
+                if mode == "on":
+                    memory_enabled = True
+                    print("Memory injection & extraction: ON\n")
+                elif mode == "off":
+                    memory_enabled = False
+                    print("Memory injection & extraction: OFF (temporary mode)\n")
+                else:
+                    print(
+                        f"Usage: /memory <on|off> (current: {'on' if memory_enabled else 'off'})\n")
+                continue
             if user_input.startswith("/"):
                 print(
-                    f"Unknown command '{user_input}'. Type /memories, /sessions, /stats, /switch <id>, /new [id], /remember <fact>, /forget <id>, /clear, or /exit.\n")
+                    f"Unknown command '{user_input}'. Type /memories, /sessions, /stats, "
+                    "/switch <id>, /new [id], /remember <fact>, /remember-project <fact>, "
+                    "/forget <id>, /memory <on|off>, /clear, or /exit.\n"
+                )
                 continue
+
             conv.add_user(user_input)
             store.append_turn(session_id, "user", user_input)
 
@@ -290,10 +343,13 @@ async def chat_loop() -> None:
                 )
 
             messages = ctx.build_messages(conv.turns())
-            memory_block = memory.build_prompt_block(user_input)
-            if memory_block:
-                messages = [
-                    {"role": "system", "content": memory_block}, *messages]
+            if memory_enabled:
+                memory_block = memory.build_prompt_block(user_input)
+                if memory_block:
+                    messages = [
+                        {"role": "system", "content": memory_block},
+                        *messages,
+                    ]
 
             print("Bot: ", end="", flush=True)
             chunks: list[str] = []
@@ -311,12 +367,15 @@ async def chat_loop() -> None:
                 conv.add_assistant(assistant_reply)
                 store.append_turn(session_id, "assistant", assistant_reply)
                 save_telemetry(ctx.estimate_tokens(conv.turns(), model=model))
-                await memory.extract_from_turn(
-                    user_input,
-                    assistant_reply,
-                    summary_provider,
-                    summary_model,
-                )
+                if memory_enabled:
+                    changes = await memory.extract_from_turn(
+                        user_input,
+                        assistant_reply,
+                        summary_provider,
+                        summary_model,
+                    )
+                    if changes and parse_bool_env("MEMORY_DEBUG_OPS", default=False):
+                        print(f"[memory ops] {', '.join(changes)}\n")
     finally:
         if hasattr(memory_store, "close"):
             memory_store.close()

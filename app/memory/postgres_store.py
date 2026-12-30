@@ -164,3 +164,38 @@ class PostgresMemoryStore:
     def close(self) -> None:
         if not self._conn.closed:
             self._conn.close()
+
+    def update_memory(
+        self,
+        namespace: str,
+        memory_id: str,
+        content: str,
+        category: str = "fact",
+    ) -> MemoryRecord | None:
+        normalized = _normalize_content(content)
+        digest = _content_hash(normalized)
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE user_memories
+                SET content = %s,
+                    content_hash = %s,
+                    category = %s,
+                    updated_at = NOW()
+                WHERE namespace = %s AND id = %s
+                RETURNING id, namespace, content, category, created_at, updated_at
+                """,
+                (normalized, digest, category, namespace, memory_id),
+            )
+            row = cur.fetchone()
+        self._conn.commit()
+        if not row:
+            return None
+        return MemoryRecord(
+            id=row[0],
+            namespace=row[1],
+            content=row[2],
+            category=row[3],
+            created_at=_to_iso(row[4]),
+            updated_at=_to_iso(row[5]),
+        )

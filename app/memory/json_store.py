@@ -140,3 +140,31 @@ class JsonMemoryStore:
 
     def clear_memories(self, namespace: str = "global") -> None:
         self._write_records(namespace, [])
+
+    def update_memory(
+        self,
+        namespace: str,
+        memory_id: str,
+        content: str,
+        category: str = "fact",
+    ) -> MemoryRecord | None:
+        normalized = _normalize_content(content)
+        digest = _content_hash(normalized)
+        now = utc_now_iso()
+        records = self._read_records(namespace)
+        for item in records:
+            if item.get("id") == memory_id:
+                item["content"] = normalized
+                item["content_hash"] = digest
+                item["category"] = category
+                item["updated_at"] = now
+                self._write_records(namespace, records)
+                return MemoryRecord(
+                    id=item["id"],
+                    namespace=namespace,
+                    content=item["content"],
+                    category=item["category"],
+                    created_at=item["created_at"],
+                    updated_at=item["updated_at"],
+                )
+        return None

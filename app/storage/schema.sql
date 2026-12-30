@@ -32,3 +32,17 @@ CREATE TABLE IF NOT EXISTS chat_compactions (
     compaction_count    INTEGER NOT NULL DEFAULT 0,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id                  TEXT PRIMARY KEY,
+    namespace           TEXT NOT NULL DEFAULT 'global',
+    content             TEXT NOT NULL,
+    content_hash        TEXT NOT NULL,
+    category            TEXT NOT NULL DEFAULT 'fact',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (namespace, content_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_memories_namespace_updated
+    ON user_memories (namespace, updated_at DESC);

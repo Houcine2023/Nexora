@@ -8,6 +8,9 @@ from app.conversation.context_manager import CompactionConfig, ContextManager
 from app.conversation.manager import ConversationManager
 from app.llm.factory import get_provider
 from app.llm.openai_compat import OpenAICompatProvider
+from app.memory.json_store import JsonMemoryStore
+from app.memory.manager import MemoryConfig, MemoryManager
+from app.memory.postgres_store import PostgresMemoryStore
 from app.storage.base import SessionTelemetry
 from app.storage.json_store import JsonChatStore
 from app.storage.postgres_store import PostgresChatStore
@@ -37,6 +40,13 @@ def parse_optional_int(env_name: str) -> int | None:
         return None
 
 
+def parse_bool_env(env_name: str, default: bool = True) -> bool:
+    raw = os.getenv(env_name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
 def build_store():
     backend = os.getenv("CHAT_STORE_BACKEND", "json").strip().lower()
     if backend == "postgres":
@@ -47,6 +57,28 @@ def build_store():
             )
         return PostgresChatStore(dsn=dsn), "postgres"
     return JsonChatStore(), "json"
+
+
+def build_memory_manager(store_backend: str) -> tuple[MemoryManager, object]:
+    namespace = os.getenv("MEMORY_NAMESPACE", "global").strip() or "global"
+    auto_extract = parse_bool_env("MEMORY_AUTO_EXTRACT", default=True)
+    max_prompt_memories = parse_optional_int("MEMORY_MAX_PROMPT") or 8
+
+    if store_backend == "postgres":
+        dsn = os.getenv("DATABASE_URL", "").strip()
+        memory_store = PostgresMemoryStore(dsn=dsn)
+    else:
+        memory_store = JsonMemoryStore()
+
+    manager = MemoryManager(
+        store=memory_store,
+        config=MemoryConfig(
+            namespace=namespace,
+            max_prompt_memories=max_prompt_memories,
+            auto_extract=auto_extract,
+        ),
+    )
+    return manager, memory_store
 
 
 def normalize_session_id(raw_id: str) -> str | None:
@@ -71,6 +103,7 @@ async def chat_loop() -> None:
     vendor = os.getenv("LLM_VENDOR", "openrouter").strip().lower()
     session_id = os.getenv("CHAT_SESSION_ID", "default")
     store, store_backend = build_store()
+    memory, memory_store = build_memory_manager(store_backend)
 
     override_window = parse_optional_int("LLM_CONTEXT_WINDOW")
     compaction_cfg = CompactionConfig.for_model(
@@ -124,9 +157,10 @@ async def chat_loop() -> None:
 
     print(
         f"Chat started (model={model}, store={store_backend}, session={session_id}, "
-        f"restored_turns={restored_count}, "
+        f"memory_ns={memory.config.namespace}, restored_turns={restored_count}, "
         f"window={ctx.compaction.effective_context_window}). "
-        "Commands: /exit, /clear, /stats, /sessions, /new [id], /switch <id>\n"
+        "Commands: /exit, /clear, /stats, /sessions, /new [id], /switch <id>, "
+        "/remember <fact>, /memories, /forget <id>\n"
     )
 
     try:
@@ -160,7 +194,7 @@ async def chat_loop() -> None:
                     continue
                 print("Saved sessions:")
                 for item in sessions:
-                    marker = "*" if item.session_id == session_id else " "
+                    marker = "->" if item.session_id == session_id else "  "
                     print(
                         f" {marker} {item.session_id} | turns={item.total_turns} | "
                         f"compactions={item.compaction_count} | model={item.model or '-'} | "
@@ -202,7 +236,42 @@ async def chat_loop() -> None:
                     f"(restored_turns={restored_count}).\n"
                 )
                 continue
-
+            if user_input.startswith("/remember"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    print("Usage: /remember <fact>\n")
+                    continue
+                rec = memory.remember(parts[1].strip())
+                print(
+                    f"Saved memory [{rec.id}] ({rec.category}): {rec.content}\n")
+                continue
+            if user_input == "/memories":
+                records = memory.list_memories()
+                if not records:
+                    print(
+                        f"No memories in namespace '{memory.config.namespace}'.\n")
+                    continue
+                print(f"Memories ({memory.config.namespace}):")
+                for rec in records:
+                    print(f"  {rec.id} | [{rec.category}] {rec.content}")
+                print()
+                continue
+            if user_input.startswith("/forget"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    print("Usage: /forget <memory_id>\n")
+                    continue
+                mem_id = parts[1].strip()
+                deleted = memory.forget(mem_id)
+                if deleted:
+                    print(f"Forgot memory '{mem_id}'.\n")
+                else:
+                    print(f"Memory '{mem_id}' not found.\n")
+                continue
+            if user_input.startswith("/"):
+                print(
+                    f"Unknown command '{user_input}'. Type /memories, /sessions, /stats, /switch <id>, /new [id], /remember <fact>, /forget <id>, /clear, or /exit.\n")
+                continue
             conv.add_user(user_input)
             store.append_turn(session_id, "user", user_input)
 
@@ -221,6 +290,10 @@ async def chat_loop() -> None:
                 )
 
             messages = ctx.build_messages(conv.turns())
+            memory_block = memory.build_prompt_block(user_input)
+            if memory_block:
+                messages = [
+                    {"role": "system", "content": memory_block}, *messages]
 
             print("Bot: ", end="", flush=True)
             chunks: list[str] = []
@@ -238,7 +311,15 @@ async def chat_loop() -> None:
                 conv.add_assistant(assistant_reply)
                 store.append_turn(session_id, "assistant", assistant_reply)
                 save_telemetry(ctx.estimate_tokens(conv.turns(), model=model))
+                await memory.extract_from_turn(
+                    user_input,
+                    assistant_reply,
+                    summary_provider,
+                    summary_model,
+                )
     finally:
+        if hasattr(memory_store, "close"):
+            memory_store.close()
         if hasattr(store, "close"):
             store.close()
         if summary_provider is not provider and hasattr(summary_provider, "close"):

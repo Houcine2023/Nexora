@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from app.memory.postgres_store import PostgresMemoryStore
 from app.storage.base import SessionTelemetry
 from app.storage.json_store import JsonChatStore
 from app.storage.postgres_store import PostgresChatStore
+from app.tools import build_default_tool_executor
 
 load_dotenv()
 
@@ -102,6 +104,15 @@ def generate_session_id() -> str:
     return f"session-{stamp}"
 
 
+async def confirm_tool_execution(name: str, args: dict) -> bool:
+    prompt = (
+        f"\n[confirm] Run tool '{name}' with "
+        f"args={json.dumps(args, ensure_ascii=False)}? [y/N]: "
+    )
+    answer = (await asyncio.to_thread(input, prompt)).strip().lower()
+    return answer in {"y", "yes"}
+
+
 async def chat_loop() -> None:
     provider = get_provider()
     model = os.getenv("LLM_MODEL", "openrouter/free")
@@ -115,6 +126,16 @@ async def chat_loop() -> None:
     memory, memory_store = build_memory_manager(store_backend)
     memory_enabled = True
 
+    workspace_root = os.getenv("NEXORA_WORKSPACE_ROOT", ".")
+    max_tool_steps = parse_optional_int("TOOL_MAX_STEPS") or 5
+    tool_executor = build_default_tool_executor(
+        memory,
+        workspace_root=workspace_root,
+        max_steps=max_tool_steps,
+        confirm_callback=confirm_tool_execution,
+    )
+    tools_enabled = parse_bool_env("TOOLS_ENABLED", default=True)
+
     override_window = parse_optional_int("LLM_CONTEXT_WINDOW")
     compaction_cfg = CompactionConfig.for_model(
         model,
@@ -124,7 +145,12 @@ async def chat_loop() -> None:
 
     conv = ConversationManager()
     ctx = ContextManager(
-        system_prompt="You are a concise, helpful engineering assistant.",
+        system_prompt=(
+            "You are a concise, helpful engineering assistant. "
+            "When reviewing code, inspect relevant files with list_files, grep_search, and read_file first, "
+            "explain proposed fixes clearly, and only call edit_file or write_file when making requested changes "
+            "(the user will be prompted to approve every write)."
+        ),
         compaction=compaction_cfg,
     )
 
@@ -169,10 +195,11 @@ async def chat_loop() -> None:
     print(
         f"Chat started (model={model}, store={store_backend}, session={session_id}, "
         f"mem_global={memory.config.global_namespace}, mem_project={proj_label}, "
-        f"restored_turns={restored_count}, window={ctx.compaction.effective_context_window}). "
+        f"tools={'on' if tools_enabled else 'off'}, restored_turns={restored_count}, "
+        f"window={ctx.compaction.effective_context_window}). "
         "Commands: /exit, /clear, /stats, /sessions, /new [id], /switch <id>, "
         "/remember <fact>, /remember-project <fact>, /memories [global|project], "
-        "/forget <id>, /memory <on|off>\n"
+        "/forget <id>, /memory <on|off>, /tools [on|off]\n"
     )
 
     try:
@@ -196,7 +223,8 @@ async def chat_loop() -> None:
                     f"trigger={ctx.compaction.trigger_tokens} | "
                     f"compacted_turns={ctx.compacted_turns} | "
                     f"compactions={ctx.compaction_count} | "
-                    f"summary_chars={len(ctx.summary)} | memory_enabled={memory_enabled}\n"
+                    f"summary_chars={len(ctx.summary)} | "
+                    f"memory_enabled={memory_enabled} | tools_enabled={tools_enabled}\n"
                 )
                 continue
             if user_input == "/sessions":
@@ -289,7 +317,8 @@ async def chat_loop() -> None:
                 print(f"Memories ({label}):")
                 for rec in records:
                     print(
-                        f"  {rec.id} | {rec.namespace} | [{rec.category}] {rec.content}")
+                        f"  {rec.id} | {rec.namespace} | [{rec.category}] {rec.content}"
+                    )
                 print()
                 continue
             if user_input.startswith("/forget"):
@@ -315,13 +344,37 @@ async def chat_loop() -> None:
                     print("Memory injection & extraction: OFF (temporary mode)\n")
                 else:
                     print(
-                        f"Usage: /memory <on|off> (current: {'on' if memory_enabled else 'off'})\n")
+                        f"Usage: /memory <on|off> (current: {'on' if memory_enabled else 'off'})\n"
+                    )
+                continue
+            if user_input == "/tools" or user_input.startswith("/tools "):
+                parts = user_input.split(maxsplit=1)
+                arg = parts[1].strip().lower() if len(parts) == 2 else ""
+                if arg == "on":
+                    tools_enabled = True
+                    print("Tool calling: ON\n")
+                elif arg == "off":
+                    tools_enabled = False
+                    print("Tool calling: OFF\n")
+                elif arg == "":
+                    specs = tool_executor.registry.list_specs(
+                        include_disabled=True)
+                    print(f"Registered tools (enabled={tools_enabled}):")
+                    for spec in specs:
+                        state = "enabled" if (
+                            tools_enabled and spec.enabled) else "disabled"
+                        confirm = "confirm" if spec.requires_confirmation else "auto"
+                        print(
+                            f"  {spec.name} | {spec.side_effect} | {confirm} | {state}")
+                    print()
+                else:
+                    print("Usage: /tools [on|off]\n")
                 continue
             if user_input.startswith("/"):
                 print(
                     f"Unknown command '{user_input}'. Type /memories, /sessions, /stats, "
                     "/switch <id>, /new [id], /remember <fact>, /remember-project <fact>, "
-                    "/forget <id>, /memory <on|off>, /clear, or /exit.\n"
+                    "/forget <id>, /memory <on|off>, /tools [on|off], /clear, or /exit.\n"
                 )
                 continue
 
@@ -342,27 +395,103 @@ async def chat_loop() -> None:
                     ctx.compaction_count,
                 )
 
-            messages = ctx.build_messages(conv.turns())
+            base_messages = ctx.build_messages(conv.turns())
             if memory_enabled:
                 memory_block = memory.build_prompt_block(user_input)
                 if memory_block:
-                    messages = [
+                    base_messages = [
                         {"role": "system", "content": memory_block},
-                        *messages,
+                        *base_messages,
                     ]
 
+            turn_messages = list(base_messages)
+            tool_schemas = (
+                tool_executor.registry.openai_schemas() if tools_enabled else None
+            )
+            can_stream_tools = (
+                tools_enabled
+                and bool(tool_schemas)
+                and hasattr(provider, "stream_turn")
+            )
+
             print("Bot: ", end="", flush=True)
-            chunks: list[str] = []
-            try:
-                async for token in provider.stream(messages, model=model):
-                    print(token, end="", flush=True)
-                    chunks.append(token)
-            except Exception as exc:
-                print(f"\n[Stream error: {exc}]\n")
+            assistant_reply = ""
+            stream_failed = False
+
+            if can_stream_tools:
+                for step in range(tool_executor.config.max_steps):
+                    step_chunks: list[str] = []
+
+                    def on_text(token: str) -> None:
+                        print(token, end="", flush=True)
+                        step_chunks.append(token)
+
+                    try:
+                        turn_result = await provider.stream_turn(
+                            turn_messages,
+                            model=model,
+                            tools=tool_schemas,
+                            on_text=on_text,
+                        )
+                    except Exception as exc:
+                        print(f"\n[Stream error: {exc}]\n")
+                        stream_failed = True
+                        break
+
+                    if not turn_result.tool_calls:
+                        assistant_reply = turn_result.content or "".join(
+                            step_chunks)
+                        break
+
+                    assistant_tool_msg = {
+                        "role": "assistant",
+                        "content": turn_result.content or None,
+                        "tool_calls": [
+                            tc.to_openai_dict() for tc in turn_result.tool_calls
+                        ],
+                    }
+                    turn_messages.append(assistant_tool_msg)
+
+                    for tc in turn_result.tool_calls:
+                        print(
+                            f"\n[tool: {tc.name}({tc.arguments})]", flush=True)
+                        result = await tool_executor.execute_call(
+                            tc.id, tc.name, tc.arguments
+                        )
+                        status = "error" if result.is_error else "ok"
+                        print(
+                            f"[tool result: {tc.name} -> {status}"
+                            f"{', truncated' if result.truncated else ''}]",
+                            flush=True,
+                        )
+                        turn_messages.append(result.to_message())
+                    print("Bot: ", end="", flush=True)
+                else:
+                    # Max steps reached: do one final tool-free pass so the user gets an answer.
+                    final_chunks: list[str] = []
+                    try:
+                        async for token in provider.stream(turn_messages, model=model):
+                            print(token, end="", flush=True)
+                            final_chunks.append(token)
+                        assistant_reply = "".join(final_chunks)
+                    except Exception as exc:
+                        print(f"\n[Stream error: {exc}]\n")
+                        stream_failed = True
+            else:
+                chunks: list[str] = []
+                try:
+                    async for token in provider.stream(turn_messages, model=model):
+                        print(token, end="", flush=True)
+                        chunks.append(token)
+                    assistant_reply = "".join(chunks)
+                except Exception as exc:
+                    print(f"\n[Stream error: {exc}]\n")
+                    stream_failed = True
+
+            if stream_failed:
                 continue
             print("\n")
 
-            assistant_reply = "".join(chunks)
             if assistant_reply:
                 conv.add_assistant(assistant_reply)
                 store.append_turn(session_id, "assistant", assistant_reply)
